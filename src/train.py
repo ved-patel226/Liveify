@@ -43,7 +43,7 @@ def train(args=None):
         studio_dir=args.studio_dir,
         live_dir=args.live_dir,
         batch_size=args.batch_size,
-        sr=encodec_sample_rate,
+        sr=args.sample_rate,
         segment_duration=args.segment_duration,
         context_length=args.context_length,
         forward_context_length=args.forward_context_length,
@@ -60,24 +60,27 @@ def train(args=None):
     )
     print(f"  Latent dim     : 128 (Encodec encoder output)")
     print(
-        f"  Model          : Cross-attention transformer, "
-        f"layers={args.latent_layers}"
+        f"  Model          : self-attention transformer, "
+        f"d_model={args.d_model}, layers={args.latent_layers}, "
+        f"heads={args.num_heads}"
     )
 
     model = EncodecLatentModel(
         latent_dim=128,
-        d_model=512,
-        num_heads=8,
-        num_layers=8,
-        ff_mult=4,
-        dropout=0.2,
-        drop_path=0.05,
+        context_length=args.context_length,
+        forward_context_length=args.forward_context_length,
+        d_model=args.d_model,
+        num_heads=args.num_heads,
+        num_layers=args.latent_layers,
+        ff_mult=args.ff_mult,
+        dropout=args.dropout,
+        drop_path=args.drop_path,
     )
 
     lightning_module = EncodecLatentLightningModule(
         model=model,
         learning_rate=args.learning_rate,
-        sample_rate=encodec_sample_rate,
+        sample_rate=args.sample_rate,
         encodec_bandwidth=args.encodec_bandwidth,
         encodec_sample_rate=encodec_sample_rate,
         forward_context_length=args.forward_context_length,
@@ -165,7 +168,7 @@ def parse_args():
 
     parser.add_argument("--studio_dir", type=str, default="../datasetv2/studio")
     parser.add_argument("--live_dir", type=str, default="../datasetv2/live")
-    parser.add_argument("--sample_rate", type=int, default=48000)
+    parser.add_argument("--sample_rate", type=int, default=24000)
     parser.add_argument("--segment_duration", type=float, default=0.5)
     parser.add_argument("--segment_overlap", type=float, default=0.75)
     parser.add_argument("--context_length", type=int, default=12)
@@ -186,12 +189,12 @@ def parse_args():
         choices=["32", "16", "bf16", "16-mixed", "bf16-mixed"],
     )
 
-    parser.add_argument("--d_model", type=int, default=128)
-    parser.add_argument("--num_heads", type=int, default=4)
-    parser.add_argument("--ff_mult", type=int, default=2)
-    parser.add_argument("--drop_path", type=float, default=0.1)
-    parser.add_argument("--dropout", type=float, default=0.3)
-    parser.add_argument("--latent_layers", type=int, default=4)
+    parser.add_argument("--d_model", type=int, default=512)
+    parser.add_argument("--num_heads", type=int, default=8)
+    parser.add_argument("--ff_mult", type=int, default=4)
+    parser.add_argument("--drop_path", type=float, default=0.05)
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--latent_layers", type=int, default=8)
 
     parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
     parser.add_argument("--log_dir", type=str, default="./logs")

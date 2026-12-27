@@ -11,6 +11,11 @@ import re
 from difflib import SequenceMatcher
 from multiprocessing import Pool
 
+try:
+    from model_utils import peak_normalize
+except ImportError:
+    from src.model_utils import peak_normalize
+
 
 # dtw distance aligner
 # * don't assume it'l align correctly
@@ -453,7 +458,7 @@ class StudioLiveDataModule(pl.LightningDataModule):
             if self.sr != encodec_sr:
                 wav = torchaudio.functional.resample(wav, self.sr, encodec_sr)
 
-            wav = wav / wav.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            wav = peak_normalize(wav)
             wav = wav.to(device)
 
             with torch.no_grad():

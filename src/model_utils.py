@@ -5,6 +5,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def peak_normalize(wav: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Scale each waveform so its peak absolute value is 1.
+
+    Args:
+        wav: Tensor whose last dimension is time.
+        eps: Floor applied to the peak to avoid division by zero.
+    """
+    peak = wav.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
+    return wav / peak
+
+
 class MultiScaleSTFTLoss(nn.Module):
     def __init__(self, fft_sizes=(512, 1024, 2048), hop_divisor=4):
         super().__init__()
