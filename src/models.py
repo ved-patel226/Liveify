@@ -22,6 +22,7 @@ try:
         RotaryPositionalEncoding,
         AttentionPool,
         CrossAttentionBlock,
+        peak_normalize,
     )
 except ImportError:
     from .model_utils import (
@@ -32,6 +33,7 @@ except ImportError:
         RotaryPositionalEncoding,
         AttentionPool,
         CrossAttentionBlock,
+        peak_normalize,
     )
 
 matplotlib.use("Agg")
@@ -85,6 +87,10 @@ class EncodecLatentModel(BaseLiveifyModel):
         self.forward_context_length = forward_context_length
         self.d_model = d_model
         self.num_slots = context_length + 1 + forward_context_length
+        if d_model % num_heads != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by num_heads ({num_heads})"
+            )
 
         self.latent_proj = nn.Sequential(
             nn.Linear(latent_dim, d_model),
@@ -144,141 +150,80 @@ class EncodecLatentModel(BaseLiveifyModel):
 
     def generate_autoregressive(
         self,
-        studio_context: torch.Tensor,  # (B, ctx_len, C, T)
+        studio_context: torch.Tensor,
         n_steps: int,
         temperature: float = 1.0,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
-        decode_strategy: str = "sample",  # "sample", "argmax", "deterministic"
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        """Autoregressive generation using model's own outputs as future context.
+        decode_strategy: str = "deterministic",
+        initial_live_context: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Predict live latents one segment at a time.
+
+        Training windows are laid out as
+        ``[past live × context_length | future studio × forward_context_length | studio target]``.
+        Generation rebuilds that window at every step: previously predicted live
+        latents fill the past slots, and studio latents fill the future and target
+        slots.
 
         Args:
-            studio_context: Initial studio latents (B, context_length, C, T)
-            n_steps: Number of future steps to generate
-            temperature: Sampling temperature (higher = more diverse)
-            top_k: Top-k filtering
-            top_p: Nucleus sampling threshold
-            decode_strategy: "sample", "argmax", or "deterministic"
+            studio_context: Studio latents ``(B, S, C, T)``. Index ``i`` is the
+                studio target for generation step ``i``. ``S`` must be at least
+                ``n_steps + forward_context_length``.
+            n_steps: Number of segments to generate.
+            temperature: Unused. Kept for call-site compatibility. This model is
+                a residual regressor, so decoding is deterministic.
+            top_k: Unused.
+            top_p: Unused.
+            decode_strategy: Unused. Generation always uses ``forward``.
+            initial_live_context: Optional past live latents
+                ``(B, context_length, C, T)``. Zeros are used when omitted.
 
         Returns:
-            all_outputs: All generated tokens (B, n_steps, C, T)
-            all_hidden: Hidden states at each step for potential inspection
+            Generated live latents ``(B, n_steps, C, T)``.
         """
-        B, ctx_len, C, T = studio_context.shape
-        device = studio_context.device
+        del temperature, top_k, top_p, decode_strategy
 
-        total_slots = ctx_len + n_steps
+        if studio_context.ndim != 4:
+            raise ValueError(
+                "studio_context must have shape (B, S, C, T), "
+                f"got {tuple(studio_context.shape)}"
+            )
 
-        context = torch.zeros(B, total_slots, C, T, device=device)
-        context[:, :ctx_len] = studio_context
+        B, S, C, T = studio_context.shape
+        needed = n_steps + self.forward_context_length
+        if S < needed:
+            raise ValueError(
+                f"studio_context has {S} slots, need at least {needed} "
+                f"(n_steps + forward_context_length)"
+            )
 
-        all_outputs = []
-
-        with torch.no_grad():  # dont use gradients for gen
-            # TODO: mabye benefical to allow gradients? e.g. for scheduled sampling or other gen-time strategies
-            for step in range(n_steps):
-                current_slot = ctx_len + step
-
-                slot_types = self._build_slot_types(
-                    B, total_slots, device, generation_mode=True
+        if initial_live_context is None:
+            live_past = studio_context.new_zeros(B, self.context_length, C, T)
+        else:
+            if initial_live_context.shape != (B, self.context_length, C, T):
+                raise ValueError(
+                    "initial_live_context must have shape "
+                    f"{(B, self.context_length, C, T)}, "
+                    f"got {tuple(initial_live_context.shape)}"
                 )
+            live_past = initial_live_context
 
-                output = self._forward_partial(context, slot_types, current_slot)
-
-                decoded = self._decode_step(
-                    output, temperature, top_k, top_p, decode_strategy
+        outputs = []
+        for step in range(n_steps):
+            target = studio_context[:, step : step + 1]
+            future = studio_context[:, step + 1 : step + 1 + self.forward_context_length]
+            if future.shape[1] < self.forward_context_length:
+                pad = studio_context.new_zeros(
+                    B, self.forward_context_length - future.shape[1], C, T
                 )
+                future = torch.cat([future, pad], dim=1)
+            window = torch.cat([live_past, future, target], dim=1)
+            pred = self.forward(window)
+            outputs.append(pred)
+            live_past = torch.cat([live_past[:, 1:], pred.unsqueeze(1)], dim=1)
 
-                all_outputs.append(decoded)
-
-                context[:, current_slot] = decoded
-
-        all_outputs = torch.stack(all_outputs, dim=1)
-
-        return all_outputs
-
-    def _forward_partial(
-        self,
-        context: torch.Tensor,
-        slot_types: torch.Tensor,
-        target_slot: int,
-    ) -> torch.Tensor:
-        """Forward pass with partial context, predicting only target_slot."""
-        B, S, C, T = context.shape
-
-        tokens = rearrange(context, "b s c t -> (b s) t c")
-        tokens = self.latent_proj(tokens)
-
-        # intra-slot attention with positional encoding
-        tokens = self.intra_pos(tokens)
-        for layer in self.intra_layers:
-            tokens = layer(tokens)
-
-        all_tokens = rearrange(tokens, "(b s) t d -> b s t d", b=B)
-
-        slot_summaries = self.slot_pool(tokens)
-        slot_summaries = rearrange(slot_summaries, "(b s) d -> b s d", b=B)
-        slot_summaries = slot_summaries + self.slot_type_embed(slot_types)
-
-        slot_summaries = self.inter_pos(slot_summaries)
-        for layer in self.inter_layers:
-            slot_summaries = layer(slot_summaries)
-
-        tgt_tokens = all_tokens[:, target_slot, 0]
-
-        for layer in self.final_cross:
-            tgt_tokens = layer(tgt_tokens, slot_summaries)
-
-        delta = self.output_proj(tgt_tokens)
-
-        return delta
-
-    def _decode_step(
-        self,
-        delta: torch.Tensor,
-        temperature: float,
-        top_k: Optional[int],
-        top_p: Optional[float],
-        strategy: str,
-    ) -> torch.Tensor:
-        """Apply decoding strategy to get final output."""
-        if strategy == "argmax":
-            return delta.clamp(-10.0, 10.0)
-
-        elif strategy == "sample":
-            if temperature != 1.0:
-                delta = delta / temperature
-
-            if top_k is not None and top_k > 0:
-                top_k_vals, _ = torch.topk(delta, min(top_k, delta.shape[-1]), dim=-1)
-                threshold = top_k_vals[..., -1:]
-                delta = torch.where(
-                    delta < threshold,
-                    torch.full_like(delta, float("-inf")),
-                    delta,
-                )
-
-            if top_p is not None and top_p < 1.0:
-                sorted_logits, sorted_indices = torch.sort(delta, descending=True)
-                cum_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-
-                sorted_mask = cum_probs > top_p
-                sorted_mask[..., 1:] = sorted_mask[..., :-1].clone()
-                sorted_mask[..., 0] = False
-
-                indices_to_remove = sorted_mask.scatter(1, sorted_indices, sorted_mask)
-                delta = torch.where(
-                    indices_to_remove,
-                    torch.full_like(delta, float("-inf")),
-                    delta,
-                )
-
-            noise = torch.randn_like(delta) * (temperature * 0.1)
-            return (delta + noise).clamp(-10.0, 10.0)
-
-        else:  # deterministic
-            return delta.clamp(-10.0, 10.0)
+        return torch.stack(outputs, dim=1)
 
 
 class EncodecLatentLightningModule(pl.LightningModule):
@@ -388,7 +333,7 @@ class EncodecLatentLightningModule(pl.LightningModule):
                 wav = F.pad(wav, (0, max_audio_len - wav.shape[-1]))
 
             wav = wav.to(self.device)
-            wav = wav / wav.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            wav = peak_normalize(wav)
 
             with torch.no_grad():
                 lat_batch = self.encodec.encoder(wav)
@@ -607,7 +552,8 @@ class EncodecLatentLightningModule(pl.LightningModule):
         """Generate live audio from studio audio autoregressively.
 
         Args:
-            studio_audio: Raw studio audio (B, L) - will be encoded if provided
+            studio_audio: Segmented studio audio (B, S, L), or (B, L) for a
+                single segment. Encoded with Encodec when latents are omitted.
             studio_latents: Pre-encoded studio latents (B, S, C, T)
             n_steps: Number of steps to generate
             temperature: Sampling temperature
@@ -623,41 +569,45 @@ class EncodecLatentLightningModule(pl.LightningModule):
         if studio_latents is not None:
             x_studio = studio_latents.to(self.device)
         elif studio_audio is not None:
-            x_studio = self._encode_audio(studio_audio.to(self.device))[0]
+            audio = studio_audio.to(self.device)
+            if audio.ndim == 2:
+                audio = audio.unsqueeze(1)
+            if audio.ndim != 3:
+                raise ValueError(
+                    "studio_audio must have shape (B, L) or (B, S, L), "
+                    f"got {tuple(studio_audio.shape)}"
+                )
+            x_studio = self._encode_audio(audio)
         else:
             raise ValueError("Must provide either studio_audio or studio_latents")
 
-        B, S, C, T = x_studio.shape
-
-        if initial_live_context is not None:
-            init_context = initial_live_context.to(self.device)
-            ctx_len = init_context.shape[1]
-            context = torch.cat([init_context, x_studio[:, :n_steps]], dim=1)
-        else:
-            ctx_len = self.model.context_length
-            context = x_studio[:, :ctx_len]
+        B = x_studio.shape[0]
 
         generated_latents = self.model.generate_autoregressive(
-            studio_context=context,
+            studio_context=x_studio,
             n_steps=n_steps,
             temperature=temperature,
             decode_strategy=decode_strategy,
+            initial_live_context=(
+                None
+                if initial_live_context is None
+                else initial_live_context.to(self.device)
+            ),
         )
 
         result = {
             "generated_latents": generated_latents,
-            "studio_context": context,
+            "studio_context": x_studio,
         }
 
         if return_audio:
-            all_latents = torch.cat([context, generated_latents], dim=1)
-            flat_latents = rearrange(all_latents, "b s c t -> (b s) c t")
+            flat_latents = rearrange(generated_latents, "b s c t -> (b s) c t")
 
             with torch.no_grad():
                 audio = self.encodec.decoder(flat_latents.float())
 
             audio = rearrange(audio, "(b s) c t -> b s c t", b=B)
-            result["generated_audio"] = audio[:, ctx_len:]
+            result["generated_audio"] = audio
             result["full_audio"] = audio
 
         return result
@@ -688,12 +638,21 @@ class EncodecLatentLightningModule(pl.LightningModule):
         if cache_len < ctx_len:
             return torch.zeros_like(studio_chunk)
 
-        context = torch.stack(generated_cache[-ctx_len:] + [studio_chunk], dim=1)
+        past = torch.stack(generated_cache[-ctx_len:], dim=1)
+        # Streaming mode has no lookahead; pad future studio slots with zeros.
+        future = studio_chunk.new_zeros(
+            studio_chunk.shape[0],
+            self.model.forward_context_length,
+            studio_chunk.shape[1],
+            studio_chunk.shape[2],
+        )
+        studio_context = torch.cat([studio_chunk.unsqueeze(1), future], dim=1)
 
         generated = self.model.generate_autoregressive(
-            studio_context=context,
+            studio_context=studio_context,
             n_steps=1,
             temperature=temperature,
+            initial_live_context=past,
         )
 
         return generated[:, 0]
